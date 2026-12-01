@@ -288,6 +288,27 @@ message AgentTelemetry {
   ParseWorker parse_worker = 4;
   // ES request parse errors for this node. Additive, non-breaking on v1.
   EsParse es_parse = 5;
+  // The agent's own CPU, throttling and memory, read from its own cgroup.
+  // Unset when the agent cannot read its cgroup. Additive, non-breaking on v1.
+  AgentResources agent_resources = 6;
+}
+
+// The agent's own container, read from its own cgroup (found through
+// /proc/self/cgroup) on each of the agent's own-cost polls. Span figures cover
+// the agent's last few polls (span_secs); "now" figures are the latest reading.
+message AgentResources {
+  uint32 span_secs            = 1;  // time the span figures cover
+  uint32 cpu_millicores       = 2;  // average CPU over the span (cpu.stat usage_usec)
+  uint32 cpu_peak_millicores  = 3;  // busiest single poll in the span
+  uint32 cpu_limit_millicores = 4;  // cpu.max quota / period; 0 = no limit
+  uint64 nr_periods           = 5;  // cpu.stat nr_periods over the span
+  uint64 nr_throttled         = 6;  // cpu.stat nr_throttled over the span
+  uint64 throttled_usec       = 7;  // cpu.stat throttled_usec over the span
+  uint64 memory_bytes         = 8;  // memory.current now
+  uint64 memory_anon_bytes    = 9;  // memory.stat anon now (what an out-of-memory kill counts)
+  uint64 memory_file_bytes    = 10; // memory.stat file now (reclaimable)
+  uint64 memory_peak_bytes    = 11; // highest memory.current reading in the span
+  uint64 memory_limit_bytes   = 12; // memory.max; 0 = no limit
 }
 
 // Sent every AEGIS_CP_HEARTBEAT_INTERVAL_SECS (default 10).
