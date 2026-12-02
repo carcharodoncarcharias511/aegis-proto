@@ -826,6 +826,14 @@ message NetworkStats {
   Trend  serve_latency_ms                = 39;  // windowed p50 serving latency, ms
   double serve_latency_baseline_ms       = 40;  // stable-gated EWMA baseline; 0 = unseeded
   Trend  serve_request_rate              = 41;  // matched request→response pairs per second
+  // IP packets per second into and out of the pod (L3), counted on the pod's own
+  // cgroup. Unset when the agent could not attach the pod's packet counters: the
+  // pod's packets are not measured (never 0).
+  Trend  packets_in                      = 42;
+  Trend  packets_out                     = 43;
+  // Normal of total packets/s (in + out): the same stable-gated EWMA as the
+  // throughput baselines, learned only while the pod is stable. 0 = unseeded.
+  double packets_baseline                = 44;
 }
 
 // ── L7 (application layer) ────────────────────────────────────────────────
