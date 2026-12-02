@@ -666,6 +666,16 @@ message CpuStats {
   // Pod CPU limit in millicores (sum of the pod's container cpu.max quotas).
   // 0 = unlimited (no cpu.max set on any container).
   uint32 limit_millicores = 6;
+  // CPU the pod used over the last poll, in millicores (cpu.stat usage_usec of
+  // its containers, summed), and the same per window, aligned with
+  // window_ratios (most recent last).
+  uint32          usage_millicores = 7;
+  repeated double usage_window     = 8;
+  // Time the pod's containers spent throttled, in milliseconds per second
+  // (cpu.stat throttled_usec, summed), over the last poll and per window. With
+  // usage it shows how far demand ran past the limit, not just that it did.
+  double          throttled_ms_per_sec = 9;
+  repeated double throttled_window     = 10;
 }
 
 // Memory signal for one pod. All values read from the pod's cgroup v2 files.
