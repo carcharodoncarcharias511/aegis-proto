@@ -1541,6 +1541,16 @@ message RestartRecord {
   string reason      = 2;  // OOMKilled, Error, Completed, …
   int32  exit_code   = 3;
   string kill_source = 4;  // "liveness" or "startup" (kubelet probe kill), "" = none
+  // How the run ended, in the container's own words: lastState.terminated.message
+  // (the termination message file, or the log's last lines when the pod sets
+  // terminationMessagePolicy FallbackToLogsOnError). "" = none written.
+  string termination_message = 5;
+  // The last lines (at most 100) of the run that ended, read from the pod's log
+  // with previous=true. Read only for a run that crashed (exit code not 0).
+  repeated string log_tail = 6;
+  // Why log_tail is empty for a crashed run, e.g. "log rotated away",
+  // "forbidden". "" when it was read or the run did not crash.
+  string log_tail_unavailable = 7;
 }
 
 // A container probe as declared on the pod spec.
@@ -1606,6 +1616,41 @@ message WorkloadStatus {
   uint32   ready        = 6;
   uint32   available    = 7;
   Severity availability = 8;  // STABLE when ready==desired; else WARNING/CRITICAL by gap
+  // Each container's requests and limits, from the workload's pod template.
+  // Init containers are not included.
+  repeated ContainerResources containers = 9;
+  // The HorizontalPodAutoscaler whose scaleTargetRef is this workload; unset
+  // when it has none.
+  Autoscaler autoscaler = 10;
+  // The workload's current revision, numbered as RevisionInfo.revision: a
+  // Deployment's deployment.kubernetes.io/revision annotation, or the revision
+  // of the ControllerRevision named by a StatefulSet's status.updateRevision or
+  // the newest of a DaemonSet's. 0 = not known.
+  int64 revision = 11;
+}
+
+// One container's resources as written in a pod template. 0 = not set.
+message ContainerResources {
+  string name                   = 1;
+  uint32 cpu_request_millicores = 2;
+  uint32 cpu_limit_millicores   = 3;
+  uint64 memory_request_bytes   = 4;
+  uint64 memory_limit_bytes     = 5;
+}
+
+// A HorizontalPodAutoscaler (autoscaling/v2), as the agent read it.
+message Autoscaler {
+  string name             = 1;
+  uint32 min_replicas     = 2;  // spec.minReplicas (Kubernetes default 1)
+  uint32 max_replicas     = 3;  // spec.maxReplicas
+  // spec.metrics' CPU Resource target, as a percent of the CPU request
+  // (averageUtilization). 0 = it does not scale on CPU utilization.
+  uint32 cpu_target_pct   = 4;
+  // Every metric it scales on, in words, e.g. "cpu 70% of request",
+  // "memory 500Mi average", "pods http_requests 100".
+  repeated string metrics = 5;
+  uint32 current_replicas = 6;  // status.currentReplicas
+  uint32 desired_replicas = 7;  // status.desiredReplicas
 }
 
 // Incremental workload-capacity change. Low churn, so sent on-change.
@@ -1964,4 +2009,200 @@ message DemoCommandResult {
   repeated string updated = 2;
   repeated string skipped = 3;
   string error            = 4;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Analysis feed: control plane → analysis engine (aegis-issues #37)
+//
+// One tenant's events, in the order the control plane committed them. The
+// engine opens the stream with an mTLS client certificate issued by the CP's
+// CA, with role "analysis" and the tenant in it; the stream carries only that
+// tenant's events and the certificate grants nothing else.
+//
+// Stream lifecycle:
+//   1. Engine calls SubscribeEvents(from_sequence = its last stored + 1).
+//   2. from_sequence 0, or older than the CP keeps (30 days): the CP sends
+//      BackfillStart{head_sequence S}, then every record the engine needs
+//      (every incident, workload, Advice item and user, and the session
+//      cutoff) as events with sequence 0, then BackfillEnd, then live events
+//      from S+1.
+//   3. Otherwise: live events from from_sequence, in order.
+//   4. FeedHeartbeat every 15 s with the tenant's head sequence.
+// Records are keyed by their own IDs, so one sent in the backfill and again
+// live is stored once.
+// ═══════════════════════════════════════════════════════════════════════════
+
+service AnalysisFeed {
+  rpc SubscribeEvents(SubscribeRequest) returns (stream FeedMessage);
+}
+
+message SubscribeRequest {
+  // The first sequence the engine wants. 0 = a full backfill.
+  uint64 from_sequence  = 1;
+  string engine_version = 2;
+}
+
+message FeedMessage {
+  oneof payload {
+    FeedEvent      event          = 1;
+    FeedHeartbeat  heartbeat      = 2;
+    BackfillStart  backfill_start = 3;
+    BackfillEnd    backfill_end   = 4;
+  }
+}
+
+// The tenant's newest sequence, so the engine knows how far behind it is.
+message FeedHeartbeat {
+  uint64 head_sequence                = 1;
+  google.protobuf.Timestamp sent_at   = 2;
+}
+
+// A backfill follows; live events resume from head_sequence + 1.
+message BackfillStart {
+  uint64 head_sequence = 1;
+}
+
+// The backfill is complete.
+message BackfillEnd {
+  uint64 head_sequence = 1;
+  uint64 records       = 2;  // events sent in the backfill
+}
+
+enum FeedEventKind {
+  FEED_EVENT_KIND_UNSPECIFIED = 0;
+  INCIDENT_OPENED             = 1;
+  INCIDENT_CAUSE_CHANGED      = 2;
+  INCIDENT_RESOLVED           = 3;
+  WORKLOAD_CHANGED            = 4;
+  WORKLOAD_REMOVED            = 5;
+  ADVICE_OPENED               = 6;
+  ADVICE_UPDATED              = 7;
+  ADVICE_RESOLVED             = 8;
+  REMEDIATION_APPLIED         = 9;
+  SESSION_CUTOFF              = 10;
+  USER_CUTOFF                 = 11;
+  USER_CHANGED                = 12;
+  USER_REMOVED                = 13;
+  BACKFILL_RECORD             = 14;  // a record's current state, sent in a backfill
+  INCIDENT_UPDATED            = 15;  // the incident's severity changed
+}
+
+message FeedEvent {
+  // Per tenant, increasing by 1 with every committed event. 0 in a backfill.
+  uint64 sequence      = 1;
+  FeedEventKind kind   = 2;
+  string tenant_id     = 3;
+  // The control plane that wrote it (AEGIS_CP_INSTANCE_ID), so an engine fed by
+  // several CPs keeps a position per CP.
+  string cp_id         = 4;
+  google.protobuf.Timestamp occurred_at = 5;
+
+  oneof payload {
+    IncidentRecord     incident    = 10;
+    WorkloadRecord     workload    = 11;
+    AdviceRecord       advice      = 12;
+    RemediationRecord  remediation = 13;
+    SessionCutoff      session_cutoff = 14;
+    UserCutoff         user_cutoff = 15;
+    UserRecord         user        = 16;
+  }
+}
+
+// An incident as the CP holds it.
+message IncidentRecord {
+  string id          = 1;
+  string ref         = 2;   // workload.replica.yymmdd.nth
+  string cluster_id  = 3;
+  string namespace   = 4;
+  string pod         = 5;
+  string owner_kind  = 6;   // Deployment, StatefulSet, DaemonSet, … ("" = bare pod)
+  string owner_name  = 7;
+  string node        = 8;
+  string severity    = 9;   // WARNING, CRITICAL
+  string trigger     = 10;  // the current cause class
+  google.protobuf.Timestamp started_at  = 11;
+  google.protobuf.Timestamp resolved_at = 12;  // unset while active
+  // The CPU throttle ratio rules the agent judged it on (0–1).
+  double warning_ratio  = 13;
+  double critical_ratio = 14;
+  // The incident exactly as GET /api/v1/incidents/{id} serves it (JSON): its
+  // episode readings, cause, cause steps and what changed before it.
+  bytes detail_json  = 15;
+  // The crashes of the pod's containers in the incident's window, each with its
+  // termination message and log tail.
+  repeated ContainerCrash crashes = 16;
+}
+
+message ContainerCrash {
+  string container      = 1;
+  RestartRecord restart = 2;
+}
+
+// A workload's spec and capacity, as the agent reports it.
+message WorkloadRecord {
+  string cluster_id        = 1;
+  WorkloadStatus workload  = 2;
+}
+
+// An Advice item as the CP holds it.
+message AdviceRecord {
+  string id          = 1;
+  string cluster_id  = 2;
+  string type        = 3;   // memory_low, single_copy, … (aegis-cp internal/advice)
+  string severity    = 4;   // now, soon, worth
+  string group       = 5;   // sizing, capacity, resilience, stability, placement
+  string state       = 6;   // open, resolved, not_detected
+  // What it is about: a workload (namespace, kind, name) or a node.
+  string namespace   = 7;
+  string kind        = 8;   // Deployment, StatefulSet, …, Node, NodeGroup
+  string name        = 9;
+  string node        = 10;
+  string title       = 11;
+  google.protobuf.Timestamp raised_at   = 12;
+  google.protobuf.Timestamp resolved_at = 13;  // unset while open
+  // The item exactly as the CP's Advice API serves it (JSON), its history
+  // included.
+  bytes detail_json  = 14;
+}
+
+// A change made by Apply (aegis-issues #37, phase 2).
+message RemediationRecord {
+  string id            = 1;
+  string finding_id    = 2;
+  string cluster_id    = 3;
+  string namespace     = 4;
+  string workload_kind = 5;
+  string workload_name = 6;
+  repeated SettingDelta changes = 7;
+  string user_id       = 8;
+  string user_email    = 9;
+  bool   ok            = 10;
+  string detail        = 11;  // the result, or the error
+}
+
+message SettingDelta {
+  string setting = 1;  // e.g. "minimum replicas", "container app CPU request"
+  string from    = 2;
+  string to      = 3;
+}
+
+// Tokens of this tenant issued before cutoff are no longer accepted.
+message SessionCutoff {
+  google.protobuf.Timestamp cutoff = 1;
+}
+
+// Tokens of this user issued before cutoff are no longer accepted.
+message UserCutoff {
+  string user_id = 1;
+  google.protobuf.Timestamp cutoff = 2;
+}
+
+// A user of the tenant, for email recipients and audit names. USER_REMOVED
+// carries only user_id.
+message UserRecord {
+  string user_id  = 1;
+  string email    = 2;
+  string name     = 3;
+  bool   is_admin = 4;
 }
