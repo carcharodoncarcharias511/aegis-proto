@@ -841,9 +841,32 @@ message NetworkStats {
   // pod's packets are not measured (never 0).
   Trend  packets_in                      = 42;
   Trend  packets_out                     = 43;
-  // Normal of total packets/s (in + out): the same stable-gated EWMA as the
-  // throughput baselines, learned only while the pod is stable. 0 = unseeded.
-  double packets_baseline                = 44;
+  // Normals of packets/s received and sent, each learned on its own: the same
+  // stable-gated EWMA as the throughput baselines, learned only while the pod is
+  // stable. 0 = unseeded.
+  double packets_in_baseline             = 44;
+  double packets_out_baseline            = 45;
+  // Bytes per second the pod received and sent, over every TCP connection it
+  // has, whichever end opened it. Bytes received is a load measure; bytes sent
+  // is not.
+  Trend  bytes_received                  = 46;
+  Trend  bytes_sent                      = 47;
+  double bytes_received_baseline         = 48;  // stable-gated EWMA; 0 = unseeded
+  double bytes_sent_baseline             = 49;  // stable-gated EWMA; 0 = unseeded
+  // Requests per second the pod received and sent, over every connection it has,
+  // filed by HTTP role. HTTP/1: a request line the pod reads is received, one it
+  // writes is sent. HTTP/2 and gRPC: counted inside the HTTP/2 library (Go,
+  // grpc-go, Node.js, nghttp2 clients) as the server handles a request or the
+  // client starts one. Requests received is a load measure; requests sent is not.
+  // Unset when no request has been seen for the pod: requests are not measured
+  // (never 0).
+  Trend  requests_received               = 50;
+  Trend  requests_sent                   = 51;
+  double requests_received_baseline      = 52;  // stable-gated EWMA; 0 = unseeded
+  double requests_sent_baseline          = 53;  // stable-gated EWMA; 0 = unseeded
+  // True once an HTTP/2 or gRPC request has been counted for the pod. False:
+  // the pod's request counts are HTTP/1.x only, and the apps mark them with *.
+  bool   requests_http2_counted          = 54;
 }
 
 // ── L7 (application layer) ────────────────────────────────────────────────
