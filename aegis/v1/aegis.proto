@@ -1900,6 +1900,7 @@ message ControlUp {
     ControlHello       hello              = 1;  // first message after the stream opens
     DemoCommandResult  demo_result        = 2;  // reply to a DemoCommand
     RemediationResult  remediation_result = 3;  // reply to a RemediationCommand
+    ApplyResult        apply_result       = 4;  // reply to an ApplyCommand
   }
 }
 
@@ -1909,6 +1910,7 @@ message ControlDown {
     DemoCommand        demo_command        = 1;
     RemediationCommand remediation_command = 2;
     EntitlementUpdate  entitlement_update  = 3;
+    ApplyCommand       apply_command       = 4;
   }
 }
 
@@ -1956,6 +1958,63 @@ message TargetOutcome {
   string container = 2;
   bool   ok        = 3;
   string detail    = 4;  // applied-limit summary on success, or the error on failure
+}
+
+// Apply (aegis-issues #37): change values on a workload that already exists so
+// a finding's recommendation takes effect. The agent never creates an object.
+// It walks the workload's ownerReferences up to the top object, which is the
+// one it writes: the workload itself, or the custom resource an operator builds
+// it from. Every change names the value the caller saw ("from"); the agent
+// refuses the whole command if any live value differs, so it never overwrites
+// a change made since. With check set it does everything but write.
+message ApplyCommand {
+  string request_id    = 1;  // correlates the ApplyResult
+  string namespace     = 2;
+  string workload_kind = 3;  // Deployment, StatefulSet or DaemonSet
+  string workload_name = 4;
+  repeated ApplyChange changes = 5;
+  bool   check         = 6;  // resolve and check only; write nothing
+  // How long to wait for an operator to carry a change made on its custom
+  // resource down to the workload before putting the custom resource back.
+  uint32 verify_secs   = 7;
+}
+
+// One value to change. Values are Kubernetes quantities or counts ("512Mi",
+// "350m", "4"); "" = not set (from) or remove (to).
+message ApplyChange {
+  string container = 1;  // the container; "" for a workload-level setting
+  // replicas, hpa_min, hpa_max, cpu_request, cpu_limit, memory_request,
+  // memory_limit, spread_by_node (to = maxSkew), node_selector (key=value),
+  // toleration (key=value:effect; from set = remove it, to set = add it)
+  string setting   = 2;
+  string from      = 3;
+  string to        = 4;
+}
+
+// What happened to an ApplyCommand.
+message ApplyResult {
+  string request_id = 1;
+  // Every change was written (or, with check, would be).
+  bool   ok         = 2;
+  // Why nothing was written, when ok is false and the reason is not one change.
+  string error      = 3;
+  // The objects walked, the workload first: "Deployment kafka/aegis-kafka-cruise-control",
+  // "Kafka kafka/aegis-kafka".
+  repeated string chain = 4;
+  // The object written: the last of the chain, or the HorizontalPodAutoscaler.
+  string target     = 5;
+  repeated ApplyOutcome outcomes = 6;
+}
+
+message ApplyOutcome {
+  ApplyChange change = 1;
+  // The field written, dotted, with list items as [key=value] and a new list
+  // item as [+]: "spec.template.spec.containers[name=api].resources.limits.memory",
+  // "spec.cruiseControl.resources.limits.memory".
+  string path        = 2;
+  bool   ok          = 3;
+  string detail      = 4;  // why it was refused or not carried down
+  string value_yaml  = 5;  // the value written when it is more than one value (a new list item), as YAML
 }
 
 // First message the agent sends on the control stream so the CP can register
@@ -2079,7 +2138,7 @@ enum FeedEventKind {
   ADVICE_OPENED               = 6;
   ADVICE_UPDATED              = 7;
   ADVICE_RESOLVED             = 8;
-  REMEDIATION_APPLIED         = 9;
+  FINDING_APPLIED             = 9;   // Apply ran on a finding
   SESSION_CUTOFF              = 10;
   USER_CUTOFF                 = 11;
   USER_CHANGED                = 12;
@@ -2102,7 +2161,7 @@ message FeedEvent {
     IncidentRecord     incident    = 10;
     WorkloadRecord     workload    = 11;
     AdviceRecord       advice      = 12;
-    RemediationRecord  remediation = 13;
+    FindingApplied     applied     = 13;
     SessionCutoff      session_cutoff = 14;
     UserCutoff         user_cutoff = 15;
     UserRecord         user        = 16;
@@ -2166,25 +2225,27 @@ message AdviceRecord {
   bytes detail_json  = 14;
 }
 
-// A change made by Apply (aegis-issues #37, phase 2).
-message RemediationRecord {
+// Apply on a finding, as it ended: one record per workload it changed (a
+// finding can change several, e.g. removing a toleration from two apps).
+message FindingApplied {
   string id            = 1;
   string finding_id    = 2;
   string cluster_id    = 3;
   string namespace     = 4;
   string workload_kind = 5;
   string workload_name = 6;
-  repeated SettingDelta changes = 7;
+  repeated ApplyOutcome outcomes = 7;
   string user_id       = 8;
   string user_email    = 9;
-  bool   ok            = 10;
-  string detail        = 11;  // the result, or the error
-}
-
-message SettingDelta {
-  string setting = 1;  // e.g. "minimum replicas", "container app CPU request"
-  string from    = 2;
-  string to      = 3;
+  bool   ok            = 10;  // every change applied
+  string error         = 11;  // why nothing was applied, when that is one reason
+  repeated string chain = 12;
+  string target        = 13;
+  google.protobuf.Timestamp started_at  = 14;
+  google.protobuf.Timestamp finished_at = 15;
+  string apply_id      = 16;  // the Apply this workload's record belongs to
+  uint32 records       = 17;  // how many workload records that Apply has
+  string finding_ref   = 18;  // F-<number>, as the user saw it
 }
 
 // Tokens of this tenant issued before cutoff are no longer accepted.
