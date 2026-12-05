@@ -1627,6 +1627,19 @@ message WorkloadStatus {
   // of the ControllerRevision named by a StatefulSet's status.updateRevision or
   // the newest of a DaemonSet's. 0 = not known.
   int64 revision = 11;
+  // Where the pod template places its pods: spec.template.spec.nodeSelector,
+  // .tolerations and .topologySpreadConstraints. Apply (aegis-issues #37)
+  // reads them to see when values it applied were set back.
+  map<string, string>       node_selector = 12;
+  repeated PodToleration    tolerations   = 13;
+  repeated PodSpreadRule    spread        = 14;
+}
+
+// One topologySpreadConstraint of a pod template.
+message PodSpreadRule {
+  string topology_key       = 1;
+  int32  max_skew           = 2;
+  string when_unsatisfiable = 3;  // DoNotSchedule or ScheduleAnyway
 }
 
 // One container's resources as written in a pod template. 0 = not set.
