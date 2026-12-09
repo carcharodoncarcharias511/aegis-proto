@@ -2480,6 +2480,12 @@ message AgentSpan {
   string linked_by      = 36;
   bool   not_linked     = 37;
   uint64 goroutine      = 38;
+
+  // Kafka: the message's partition and offset (its topic is destination),
+  // when known. Producer and consumer spans of one message share them.
+  int32  messaging_partition = 39;
+  int64  messaging_offset    = 40;
+  bool   has_message_id      = 41;
 }
 
 enum LossReason {
