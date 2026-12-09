@@ -1914,6 +1914,7 @@ message ControlUp {
     DemoCommandResult  demo_result        = 2;  // reply to a DemoCommand
     RemediationResult  remediation_result = 3;  // reply to a RemediationCommand
     ApplyResult        apply_result       = 4;  // reply to an ApplyCommand
+    TracingResult      tracing_result     = 5;  // reply to a TracingCommand (#41)
   }
 }
 
@@ -1924,6 +1925,8 @@ message ControlDown {
     RemediationCommand remediation_command = 2;
     EntitlementUpdate  entitlement_update  = 3;
     ApplyCommand       apply_command       = 4;
+    TracingCommand     tracing_command     = 5;  // #41
+    TracesEndpoint     traces_endpoint     = 6;  // #41
   }
 }
 
@@ -2279,4 +2282,520 @@ message UserRecord {
   string email    = 2;
   string name     = 3;
   bool   is_admin = 4;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// End-to-end tracing (aegis-issues #41)
+//
+// Three links:
+//   1. CP -> agent on the control stream: turn tracing on or off for a
+//      workload (TracingCommand / TracingResult), and where the trace service
+//      is (TracesEndpoint).
+//   2. Agent -> trace service on its own port (9093), mTLS with the agent's
+//      certificate: TraceIngest. Spans, lost-span counts and the pod and node
+//      readings go up; the tracing settings the agent needs come down.
+//   3. Trace service -> CP on 9091, mTLS with an "aegis-traces" certificate
+//      (one per tenant): TraceLink. Results of turning tracing on or off,
+//      incident windows, summary questions and deletions come down; summaries,
+//      deletion results and audit entries go up.
+// Spans never pass through the CP.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ── CP -> agent: turning tracing on or off for a workload ─────────────────
+
+// Sets or removes the OpenTelemetry Operator's injection annotation and the
+// read-only aegis-tracing volume on the workload's pod template. The agent
+// first checks the running process for another tracing library, and whether
+// Argo CD or Flux manages the workload; in either case it changes nothing.
+message TracingCommand {
+  string request_id    = 1;  // correlates the TracingResult
+  string namespace     = 2;
+  string workload_kind = 3;  // Deployment, StatefulSet or DaemonSet
+  string workload_name = 4;
+  bool   enable        = 5;  // true: turn on; false: turn off
+  // Resolve and check only (language, other library, manager); write nothing.
+  bool   check         = 6;
+}
+
+enum TracingRefusal {
+  TRACING_REFUSAL_UNSPECIFIED = 0;
+  OTHER_LIBRARY        = 1;  // another tracing library is in the process (other_library names it)
+  MANAGED_BY_GITOPS    = 2;  // Argo CD or Flux manages the workload (manager names it)
+  WRITE_NOT_ALLOWED    = 3;  // the chart's tracing.changeWorkloads switch is off
+  LANGUAGE_UNSUPPORTED = 4;  // no library for the detected language yet
+  NOT_FOUND            = 5;  // the workload doesn't exist
+  WRITE_FAILED         = 6;  // the Kubernetes API refused the change (error says why)
+}
+
+message TracingResult {
+  string request_id    = 1;
+  bool   ok            = 2;  // the change was written (or, with check, would be)
+  TracingRefusal refusal = 3;
+  string error         = 4;  // the API error, when refusal is WRITE_FAILED
+  // The language detected from the running process: nodejs, python, go, java,
+  // dotnet, ruby, php, rust, cpp; "" when no pod is running.
+  string language      = 5;
+  string other_library = 6;  // "New Relic", "Datadog", "Dynatrace", "OpenTelemetry", …
+  string manager       = 7;  // "Argo CD", "Flux"
+  // What the customer adds to the pod template themselves, when Aegis changes
+  // nothing: the annotation and the volume, as YAML.
+  string manual_yaml   = 8;
+  // Go is traced with eBPF hooks and needs no change or restart.
+  bool   restart_needed = 9;
+  uint32 pods          = 10; // pods the rollout replaces
+}
+
+// Where this tenant's trace service listens for spans. Pushed after the
+// control stream registers and again when it changes. An empty address means
+// tracing is not set up for the tenant.
+message TracesEndpoint {
+  string address     = 1;  // host:port
+  string server_name = 2;  // the name on the trace service's certificate
+}
+
+// ── Agent <-> trace service (9093) ────────────────────────────────────────
+
+service TraceIngest {
+  // Opened by each agent and kept open. Spans, losses and readings go up;
+  // settings come down, at once and on every change.
+  rpc OpenSpanStream(stream SpanUp) returns (stream SpanDown);
+}
+
+message SpanUp {
+  oneof payload {
+    SpanHello     hello    = 1;  // first message
+    SpanBatch     batch    = 2;
+    SpanLoss      loss     = 3;
+    TraceReadings readings = 4;
+    TracedProcess process  = 5;  // a traced process started or stopped
+  }
+}
+
+message SpanDown {
+  oneof payload {
+    AgentTracingSettings settings = 1;
+  }
+}
+
+message SpanHello {
+  string cluster_id    = 1;
+  string node_name     = 2;
+  string agent_version = 3;
+  // The /dev/null hook was attached (plugin spans can be received).
+  bool   devnull_hook  = 4;
+  // The Go hooks were loaded; go_write: the traceparent write is possible
+  // (not blocked by kernel lockdown).
+  bool   go_hooks      = 5;
+  bool   go_write      = 6;
+  string kernel        = 7;
+}
+
+// The pod a batch or reading came from, from the cgroup ID of the writer.
+message TracePod {
+  string namespace     = 1;
+  string pod           = 2;
+  string pod_uid       = 3;
+  string container     = 4;
+  string workload_kind = 5;
+  string workload_name = 6;
+  string node          = 7;
+  string language      = 8;
+}
+
+// One batch of finished spans.
+message SpanBatch {
+  TracePod pod = 1;
+  uint32 pid   = 2;
+  // From the plugin: its batch number, counted per process from 1, so a gap
+  // is a lost batch. 0 for Go spans.
+  uint64 seq   = 3;
+  // From the plugin: the batch as the library wrote it, an OTLP
+  // ExportTraceServiceRequest (protobuf), unchanged.
+  bytes  otlp  = 4;
+  // From the Go hooks: the spans the agent built.
+  repeated AgentSpan spans = 5;
+  // The span count the plugin declared in the batch header.
+  uint32 declared_spans = 6;
+  google.protobuf.Timestamp received_at = 7;
+}
+
+enum SpanKind {
+  SPAN_KIND_UNSPECIFIED = 0;
+  SPAN_SERVER   = 1;
+  SPAN_CLIENT   = 2;
+  SPAN_PRODUCER = 3;
+  SPAN_CONSUMER = 4;
+  SPAN_INTERNAL = 5;
+}
+
+// A span the agent built from the Go hooks.
+message AgentSpan {
+  bytes  trace_id       = 1;   // 16 bytes
+  bytes  span_id        = 2;   // 8 bytes
+  bytes  parent_span_id = 3;   // 8 bytes; empty for an entry point
+  SpanKind kind         = 4;
+  string name           = 5;   // "GET /titles", "plans.v1.Plans/Get", "SELECT plans"
+  uint64 start_unix_nano = 6;
+  uint64 end_unix_nano   = 7;
+  string protocol       = 8;   // HTTP/1.1, HTTP/2, gRPC, postgresql, mysql, redis, mongodb, kafka
+  // HTTP
+  string method         = 9;
+  string route          = 10;  // path without query string or token
+  string host           = 11;
+  uint32 status_code    = 12;
+  // gRPC
+  string grpc_service   = 13;
+  string grpc_method    = 14;
+  int32  grpc_status    = 15;  // -1 when not known
+  string grpc_call_type = 16;  // unary, server_streaming, client_streaming, bidi_streaming
+  uint32 messages_sent  = 17;
+  uint32 messages_received = 18;
+  uint64 first_message_unix_nano = 19;
+  uint64 deadline_nanos = 20;  // the caller's deadline, 0 = none
+  // Databases and queues
+  string db_statement   = 21;  // without its values
+  string destination    = 22;  // topic or queue
+  // The other side
+  string peer_address   = 23;
+  uint32 peer_port      = 24;
+  bool   error          = 25;
+  string error_message  = 26;
+  // Who, read at an entry point (claims only; the token never leaves the node)
+  string user_id        = 27;
+  string session_id     = 28;
+  string device_id      = 29;
+  string user_agent     = 30;
+  string client_address = 31;
+  bool   first_call     = 32;  // a first call: the identity came from its response
+  // Payment link: a hash of the payment ID, and which side found it
+  string payment_id_hash = 33;
+  string payment_provider_id = 34;
+  bool   payment_callback = 35;
+  // How the span was linked to its parent: context, goroutine or channel.
+  // not_linked: its request is not known with proof; it is kept apart.
+  string linked_by      = 36;
+  bool   not_linked     = 37;
+  uint64 goroutine      = 38;
+}
+
+enum LossReason {
+  LOSS_REASON_UNSPECIFIED = 0;
+  RING_FULL      = 1;  // the kernel ring was full
+  BATCH_GAP      = 2;  // batch numbers skipped (agent restart, or a lost write)
+  AGENT_MEMORY   = 3;  // the agent's span memory (64 MB) was full
+  TOO_LARGE      = 4;  // a batch over the size limit
+  BAD_BATCH      = 5;  // a batch that could not be read
+  SEND_FAILED    = 6;  // the trace service could not be reached in time
+}
+
+// Spans that were lost, counted where they were lost.
+message SpanLoss {
+  TracePod pod    = 1;
+  uint32 pid      = 2;
+  LossReason reason = 3;
+  uint64 batches  = 4;
+  uint64 spans    = 5;  // 0 when not known
+  uint64 first_seq = 6;
+  uint64 last_seq  = 7;
+  google.protobuf.Timestamp at = 8;
+}
+
+// A traced process started or ended, so a batch gap at its end is not counted
+// as loss.
+message TracedProcess {
+  TracePod pod  = 1;
+  uint32 pid    = 2;
+  bool   ended  = 3;
+  uint64 last_seq = 4;  // the last batch number received, when ended
+}
+
+// Every 5 seconds: a reading for each traced pod on the node, and the node's.
+message TraceReadings {
+  google.protobuf.Timestamp captured_at = 1;
+  uint32 window_secs = 2;
+  NodeTraceReading node = 3;
+  repeated PodTraceReading pods = 4;
+}
+
+message NodeTraceReading {
+  string node          = 1;
+  double cpu_busy_ratio = 2;   // the node's CPUs in use, 0-1
+  bool   cpu_measured  = 3;
+  // The pod that used the most CPU on the node in the window.
+  string top_cpu_namespace = 4;
+  string top_cpu_pod       = 5;
+  double top_cpu_cores     = 6;
+}
+
+message PodTraceReading {
+  TracePod pod = 1;
+  double cpu_throttled_ratio = 2;  // throttled periods / periods, 0-1
+  double cpu_used_cores      = 3;
+  double cpu_limit_cores     = 4;  // 0 = no limit
+  double memory_ratio        = 5;  // working set / limit, 0-1; 0 = no limit
+  double memory_psi_some     = 6;  // memory pressure, share of the window
+  uint64 retransmits         = 7;
+  // Time its threads waited for a CPU without being throttled, share of the
+  // window (run-queue wait).
+  double cpu_wait_ratio      = 8;
+  // Each reading was measured; false = not measured, shown so.
+  bool cpu_measured          = 9;
+  bool memory_measured       = 10;
+  bool retransmits_measured  = 11;
+  bool cpu_wait_measured     = 12;
+}
+
+// The tracing settings an agent needs. Sent in full on connect and on every
+// change; version increases with each change.
+message AgentTracingSettings {
+  uint64 version = 1;
+  // The workloads with tracing on, in this agent's cluster.
+  repeated TracedWorkload workloads = 2;
+  JwtSettings jwt = 3;
+  repeated FirstCall first_calls = 4;
+  repeated PaymentProvider payment_providers = 5;
+  // The content of the aegis-tracing ConfigMap the agent writes in each
+  // traced workload's namespace, for the plugin (JSON). The agent writes it
+  // as given.
+  string plugin_config_json = 6;
+  // Go: whether the hooks may write traceparent into outgoing calls.
+  bool go_write = 7;
+}
+
+message TracedWorkload {
+  string namespace = 1;
+  string kind      = 2;
+  string name      = 3;
+  string language  = 4;
+}
+
+message JwtSettings {
+  bool   authorization_header = 1;
+  string cookie        = 2;  // "" = not read
+  string url_parameter = 3;  // "" = not read
+  string user_claim    = 4;  // default "sub"
+  string session_claim = 5;  // default "sid"
+  string device_claim  = 6;  // "" = none
+  string forwarding_header = 7;  // default "X-Forwarded-For"
+}
+
+enum JwtLocation {
+  JWT_LOCATION_UNSPECIFIED = 0;
+  RESPONSE_BODY_FIELD  = 1;  // a JSON field of the body
+  RESPONSE_HEADER      = 2;
+  SET_COOKIE           = 3;
+  GRPC_MESSAGE_FIELD   = 4;  // a field of the response message
+  GRPC_METADATA        = 5;
+}
+
+// A call that fetches the JWT: its response holds it.
+message FirstCall {
+  string id      = 1;
+  bool   grpc    = 2;
+  bool   http1   = 3;  // HTTP: the versions it matches
+  bool   http2   = 4;
+  string host    = 5;  // "" = any host
+  string method  = 6;  // HTTP
+  string route   = 7;  // HTTP; a part in braces matches any one segment
+  string grpc_service = 8;
+  string grpc_method  = 9;
+  JwtLocation location = 10;
+  string field   = 11; // dotted field, header name, cookie name or metadata key
+}
+
+enum IdLocation {
+  ID_LOCATION_UNSPECIFIED = 0;
+  ID_RESPONSE_BODY = 1;
+  ID_REQUEST_BODY  = 2;
+  ID_HEADER        = 3;
+  ID_URL_PATH      = 4;
+  ID_QUERY         = 5;
+  ID_DB_QUERY      = 6;  // taken from a database query the callback runs
+}
+
+message PaymentProvider {
+  string id   = 1;
+  string name = 2;
+  string address = 3;            // the provider's host
+  IdLocation start_location = 4; // where the payment ID is when the payment starts
+  string start_field = 5;
+  string callback_method = 6;
+  string callback_route  = 7;
+  IdLocation callback_location = 8;
+  string callback_field = 9;
+}
+
+// ── Trace service <-> CP (on the CP's 9091) ───────────────────────────────
+
+service TraceLink {
+  // Opened by the trace service with its aegis-traces certificate; the tenant
+  // is the certificate's OU. The CP serves nothing else to that certificate.
+  rpc OpenTraceLink(stream TraceUp) returns (stream TraceDown);
+}
+
+message TraceUp {
+  oneof payload {
+    TraceLinkHello        hello    = 1;
+    IncidentTraceSummary  summary  = 2;
+    TraceDeletionResult   deletion = 3;
+    TraceAuditEntry       audit    = 4;
+    TraceWorkloadRequest  workload = 5;  // turn tracing on or off for a workload
+  }
+}
+
+message TraceDown {
+  oneof payload {
+    TraceLinkAck          ack       = 1;
+    TracingStateChange    state     = 2;  // result of turning tracing on or off
+    IncidentWindow        incident  = 3;  // an incident opened, changed or closed
+    TraceSummaryRequest   summary_request = 4;
+    TraceDeletionRequest  deletion  = 5;
+    EntitlementUpdate     entitlement = 6; // the tenant's licence features
+  }
+}
+
+message TraceLinkHello {
+  string version = 1;
+  // Where agents reach the trace service (host:port), and the name on its
+  // certificate. The CP passes them to the agents as TracesEndpoint.
+  string address     = 2;
+  string server_name = 3;
+}
+
+message TraceLinkAck {
+  string cp_version = 1;
+  string tenant_id  = 2;
+}
+
+// Turning tracing on or off, asked of the CP by the trace service on an
+// admin's behalf. The CP sends a TracingCommand to an agent of the cluster
+// and returns the outcome as a TracingStateChange.
+message TraceWorkloadRequest {
+  string request_id    = 1;
+  string cluster_id    = 2;
+  string namespace     = 3;
+  string workload_kind = 4;
+  string workload_name = 5;
+  bool   enable        = 6;
+  bool   check         = 7;
+  string user_id       = 8;
+}
+
+message TracingStateChange {
+  string request_id    = 1;
+  string cluster_id    = 2;
+  string namespace     = 3;
+  string workload_kind = 4;
+  string workload_name = 5;
+  bool   enable        = 6;
+  TracingResult result = 7;
+  string user_id       = 8;
+  google.protobuf.Timestamp at = 9;
+}
+
+// An incident, so the trace service can mark traces taken while it was open
+// and keep up to 100 failed or slow ones without expiry.
+message IncidentWindow {
+  string incident_id = 1;
+  string ref         = 2;
+  string cluster_id  = 3;
+  string namespace   = 4;
+  string pod         = 5;
+  string owner_kind  = 6;
+  string owner_name  = 7;
+  string cause       = 8;
+  google.protobuf.Timestamp started_at  = 9;
+  google.protobuf.Timestamp resolved_at = 10;  // unset while open
+}
+
+// Where did the time go and where did errors start for this workload, now and
+// normally?
+message TraceSummaryRequest {
+  string request_id  = 1;
+  string incident_id = 2;
+  string cluster_id  = 3;
+  string namespace   = 4;
+  string owner_kind  = 5;
+  string owner_name  = 6;
+  google.protobuf.Timestamp now_from    = 7;
+  google.protobuf.Timestamp now_to      = 8;
+  google.protobuf.Timestamp normal_from = 9;
+  google.protobuf.Timestamp normal_to   = 10;
+}
+
+// The trace service's answer: span timings, counts and errors only, never
+// the agent's CPU or memory readings, worked out from every captured request.
+message IncidentTraceSummary {
+  string request_id  = 1;
+  string incident_id = 2;
+  google.protobuf.Timestamp generated_at = 3;
+  // false: the traces are not used for the cause; not_usable_reason says why.
+  bool   usable            = 4;
+  string not_usable_reason = 5;
+  uint64 requests_now      = 6;
+  uint64 requests_normal   = 7;
+  // Where the time went, per part, as the median per request.
+  repeated TimePart parts  = 8;
+  repeated ErrorSource errors = 9;
+  repeated EndpointCount endpoints = 10;
+  // Spans dropped or not linked in the window.
+  uint64 spans_dropped     = 11;
+  uint64 spans_not_linked  = 12;
+  // The workload itself has tracing on; when false only its callers' wait for
+  // it is measured.
+  bool   workload_traced   = 13;
+  repeated string example_trace_ids = 14;  // hex
+}
+
+message TimePart {
+  string part      = 1;  // "itself", or the service, database, queue or outside address
+  string kind      = 2;  // self, service, database, queue, outside
+  double now_ms    = 3;
+  double normal_ms = 4;
+  double now_p95_ms    = 5;
+  double normal_p95_ms = 6;
+}
+
+message ErrorSource {
+  string part        = 1;  // where the error started
+  uint64 now_count   = 2;
+  uint64 normal_count = 3;
+  string example     = 4;  // a status, such as "503" or "DEADLINE_EXCEEDED"
+  google.protobuf.Timestamp first_seen = 5;
+}
+
+message EndpointCount {
+  string endpoint    = 1;
+  uint64 now_count   = 2;
+  uint64 normal_count = 3;
+  double now_median_ms    = 4;
+  double normal_median_ms = 5;
+}
+
+// Delete every trace of a user, session or device. Sent by the CP once the
+// admin's phrase and passkey are checked; repeated until a result arrives.
+message TraceDeletionRequest {
+  string deletion_id = 1;
+  string subject_id  = 2;  // the user, session or device ID
+  string requested_by = 3; // user id
+  google.protobuf.Timestamp requested_at = 4;
+}
+
+message TraceDeletionResult {
+  string deletion_id = 1;
+  bool   done        = 2;
+  uint64 traces      = 3;
+  uint64 records     = 4;
+  string error       = 5;
+  google.protobuf.Timestamp finished_at = 6;
+}
+
+// An entry for the CP's audit log: a search by user or device, a settings
+// change.
+message TraceAuditEntry {
+  string user_id = 1;
+  string action  = 2;  // trace_search, tracing_settings_changed, …
+  string detail  = 3;
+  google.protobuf.Timestamp at = 4;
 }
