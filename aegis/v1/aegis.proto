@@ -2207,6 +2207,9 @@ message IncidentRecord {
   // The crashes of the pod's containers in the incident's window, each with its
   // termination message and log tail.
   repeated ContainerCrash crashes = 16;
+  // The incident's trace summary (IncidentTraceSummary as JSON, proto field
+  // names), empty when there is none. A new summary sends the incident again.
+  bytes trace_summary_json = 17;
 }
 
 message ContainerCrash {
