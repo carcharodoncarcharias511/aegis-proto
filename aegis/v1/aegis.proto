@@ -2486,6 +2486,10 @@ message AgentSpan {
   int32  messaging_partition = 39;
   int64  messaging_offset    = 40;
   bool   has_message_id      = 41;
+  // Kafka: the cluster ID of the cluster the message went through, when the
+  // agent knows it (from the broker's Metadata reply to the pod). A send and a
+  // handling with two different clusters are never one message.
+  string messaging_cluster   = 42;
 }
 
 enum LossReason {
