@@ -2319,6 +2319,9 @@ message TracingCommand {
   bool   enable        = 5;  // true: turn on; false: turn off
   // Resolve and check only (language, other library, manager); write nothing.
   bool   check         = 6;
+  // Turn on without changing the workload: the customer adds the change and
+  // restarts it themselves. The plugin's ConfigMap is still written.
+  bool   leave_workload = 7;
 }
 
 enum TracingRefusal {
@@ -2557,6 +2560,9 @@ message PodTraceReading {
   bool memory_measured       = 10;
   bool retransmits_measured  = 11;
   bool cpu_wait_measured     = 12;
+  // Node or Python: the pod's processes run with the OpenTelemetry library the
+  // Operator injects, so a restart that adds it has happened in this pod.
+  bool library_loaded        = 13;
 }
 
 // The tracing settings an agent needs. Sent in full on connect and on every
@@ -2693,6 +2699,7 @@ message TraceWorkloadRequest {
   bool   enable        = 6;
   bool   check         = 7;
   string user_id       = 8;
+  bool   leave_workload = 9;  // as TracingCommand.leave_workload
 }
 
 message TracingStateChange {
