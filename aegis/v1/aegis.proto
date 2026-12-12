@@ -2493,6 +2493,10 @@ message AgentSpan {
   // agent knows it (from the broker's Metadata reply to the pod). A send and a
   // handling with two different clusters are never one message.
   string messaging_cluster   = 42;
+  // SQS, Pub/Sub and Redis streams: the message's own ID, as text (an SQS
+  // MessageId, a Pub/Sub message ID, a Redis stream entry ID). Producer and
+  // consumer spans of one message share it.
+  string messaging_message_id = 43;
 }
 
 enum LossReason {
