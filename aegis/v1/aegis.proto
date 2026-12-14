@@ -2474,7 +2474,9 @@ message AgentSpan {
   string user_agent     = 30;
   string client_address = 31;
   bool   first_call     = 32;  // a first call: the identity came from its response
-  // Payment link: a hash of the payment ID, and which side found it
+  // Payment link: a hash of the payment ID, and which side found it. Several
+  // payments (a callback listing them) are separated by ","; the IDs of one
+  // payment found in different places of one callback are joined by "+".
   string payment_id_hash = 33;
   string payment_provider_id = 34;
   bool   payment_callback = 35;
@@ -2503,6 +2505,9 @@ message AgentSpan {
   // payment_provider_id names the provider either way.
   string order_id_hash = 44;
   bool   order_flow    = 45;
+  // A status call to the provider (its status_route), not a payment; it is
+  // counted with the callbacks (payment_callback is set too).
+  bool   payment_check = 46;
 }
 
 enum LossReason {
@@ -2671,7 +2676,12 @@ message PaymentProvider {
   string id   = 1;
   string name = 2;
   string address = 3;            // the provider's host
-  IdLocation start_location = 4; // in the provider's answer: ID_RESPONSE_BODY or ID_HEADER (a redirect's Location included)
+  // Where the payment ID is when the payment starts. In the provider's answer:
+  // ID_RESPONSE_BODY or ID_HEADER (a redirect's Location included). In the
+  // payment request the app sends (a provider that lets the app choose the
+  // ID; start_in_request set): ID_REQUEST_BODY, ID_HEADER, ID_URL_PATH
+  // (start_field is the route with {id}) or ID_QUERY.
+  IdLocation start_location = 4;
   string start_field = 5;
   string callback_method = 6;
   string callback_route  = 7;
@@ -2684,6 +2694,39 @@ message PaymentProvider {
   string callback_pattern = 11;
   // Not set: a payment sent outside the user's trace has no user.
   OrderIdLocation order = 12;
+  // The payment ID is in the payment request the app sends, not the answer.
+  bool start_in_request = 13;
+  // The callback's value is encoded; callback_inner is the field (base64
+  // JSON) or claim (JWT) inside it that holds the ID.
+  IdDecode callback_decode = 14;
+  string callback_inner = 15;
+  // More places the provider sends an ID of the same payment: other fields of
+  // the callback, or other callback endpoints. A callback carrying two of the
+  // IDs ties them together, so a later one with only one of them finds the
+  // payment.
+  repeated CallbackPlace callback_also = 16;
+  // Set: the provider does not call back; the app asks for the payment's
+  // status with this call to the provider's address ({id} in the route).
+  string status_method = 17;
+  string status_route  = 18;
+}
+
+enum IdDecode {
+  ID_DECODE_NONE   = 0;
+  ID_DECODE_BASE64 = 1;  // base64 (standard or URL) of JSON
+  ID_DECODE_JWT    = 2;  // a JWT; the claim is read, the signature is not checked
+}
+
+// One more place a provider sends a payment's ID.
+message CallbackPlace {
+  // "" and "": the provider's callback endpoint (callback_method, callback_route).
+  string method = 1;
+  string route  = 2;
+  IdLocation location = 3;  // ID_REQUEST_BODY, ID_HEADER, ID_URL_PATH ({id} in the route) or ID_QUERY
+  string field   = 4;
+  string pattern = 5;
+  IdDecode decode = 6;
+  string inner   = 7;
 }
 
 // ── Trace service <-> CP (on the CP's 9091) ───────────────────────────────
