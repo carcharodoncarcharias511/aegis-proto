@@ -2497,6 +2497,12 @@ message AgentSpan {
   // MessageId, a Pub/Sub message ID, a Redis stream entry ID). Producer and
   // consumer spans of one message share it.
   string messaging_message_id = 43;
+  // Order or transaction ID link (a payment provider's order settings): a hash
+  // of the ID, and which side found it. order_flow false: the payment request
+  // sent to the provider; true: the user's request or message that has it.
+  // payment_provider_id names the provider either way.
+  string order_id_hash = 44;
+  bool   order_flow    = 45;
 }
 
 enum LossReason {
@@ -2634,19 +2640,50 @@ enum IdLocation {
   ID_HEADER        = 3;
   ID_URL_PATH      = 4;
   ID_QUERY         = 5;
-  ID_DB_QUERY      = 6;  // taken from a database query the callback runs
+  ID_DB_QUERY      = 6;  // not offered and not read
+  ID_MESSAGE_BODY      = 7;  // a queue message's body: a JSON or form field
+  ID_MESSAGE_ATTRIBUTE = 8;  // a queue message's attribute (SQS, Pub/Sub) or header (Kafka)
+}
+
+// Where an order or transaction ID is: in the payment the app sends to the
+// provider, and in the user's request or message that has the same ID. A
+// payment the app sends later, outside the user's trace, is linked to the user
+// by it.
+message OrderIdLocation {
+  // The payment request to the provider: ID_REQUEST_BODY, ID_HEADER,
+  // ID_QUERY, or ID_URL_PATH (payment_field is then a route with {id}).
+  IdLocation payment_location = 1;
+  string payment_field   = 2;  // field, header name, parameter name or route
+  string payment_pattern = 3;  // "" = the whole value; else the text around {id}
+  // The user's flow: a queue message (flow_queue) or an incoming request.
+  bool   flow_queue      = 4;
+  string flow_queue_name = 5;
+  string flow_method     = 6;  // incoming request
+  string flow_route      = 7;  // incoming request; {id} marks the ID for ID_URL_PATH
+  // ID_MESSAGE_BODY, ID_MESSAGE_ATTRIBUTE for a message; ID_REQUEST_BODY,
+  // ID_HEADER, ID_QUERY, ID_URL_PATH for a request.
+  IdLocation flow_location = 8;
+  string flow_field      = 9;
+  string flow_pattern    = 10;
 }
 
 message PaymentProvider {
   string id   = 1;
   string name = 2;
   string address = 3;            // the provider's host
-  IdLocation start_location = 4; // where the payment ID is when the payment starts
+  IdLocation start_location = 4; // in the provider's answer: ID_RESPONSE_BODY or ID_HEADER (a redirect's Location included)
   string start_field = 5;
   string callback_method = 6;
   string callback_route  = 7;
   IdLocation callback_location = 8;
-  string callback_field = 9;
+  string callback_field = 9;     // field, header or parameter name; "" for ID_URL_PATH ({id} in callback_route)
+  // "" = the whole value is the ID; else the text around it, with {id} where
+  // it is ("/v1/payments/{id}", "id={id}"). With nothing after {id}, the ID
+  // ends at , ; & ? # / " or a space.
+  string start_pattern    = 10;
+  string callback_pattern = 11;
+  // Not set: a payment sent outside the user's trace has no user.
+  OrderIdLocation order = 12;
 }
 
 // ── Trace service <-> CP (on the CP's 9091) ───────────────────────────────
