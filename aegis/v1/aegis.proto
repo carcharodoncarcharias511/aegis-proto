@@ -2375,6 +2375,7 @@ message SpanUp {
     SpanLoss      loss     = 3;
     TraceReadings readings = 4;
     TracedProcess process  = 5;  // a traced process started or stopped
+    ConnTimings   connections = 6;
   }
 }
 
@@ -2539,6 +2540,26 @@ message TracedProcess {
   uint32 pid    = 2;
   bool   ended  = 3;
   uint64 last_seq = 4;  // the last batch number received, when ended
+}
+
+// The connections of the node's traced pods that carried their first byte since
+// the last message: when each was started, ready and first used. A request is
+// tied to the connection it went out on by the caller's address and port.
+message ConnTimings {
+  repeated ConnTiming connections = 1;
+}
+
+message ConnTiming {
+  TracePod pod = 1;         // the pod on this side of the connection
+  bool   accepted = 2;      // false: the pod opened it; true: the pod accepted it
+  string caller_address = 3;
+  uint32 caller_port    = 4;
+  string callee_address = 5;  // as this side sees it (a Service address where the caller used one)
+  uint32 callee_port    = 6;
+  uint64 start_unix_nano = 7;       // opened: the pod started connecting; accepted: its socket for it was made
+  uint64 ready_unix_nano = 8;       // the connection was established on this side
+  uint64 first_byte_unix_nano = 9;  // opened: the first byte was sent; accepted: the first byte arrived
+  bool   encrypted = 10;    // opened only: the first bytes are a TLS handshake
 }
 
 // Every 5 seconds: a reading for each traced pod on the node, and the node's.
