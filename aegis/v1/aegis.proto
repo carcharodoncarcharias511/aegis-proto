@@ -707,6 +707,19 @@ message AvailabilityStats {
   string   reason        = 2;  // "", "OOMKilled", "CrashLoopBackOff", "NotReady", "Pending", "ImagePullBackOff", "Error"
   uint32   restart_count = 3;
   bool     ready         = 4;  // pod's Ready condition
+  // Where the pod is in its start-up. While it is PREPARING or STARTING, not
+  // being Ready does not raise trend.
+  StartupPhase startup   = 5;
+  // Since when the pod has been in that phase; unset when startup is NONE.
+  google.protobuf.Timestamp startup_since = 6;
+}
+
+// A pod's start-up, from its containers' states (aegis-issues #28).
+enum StartupPhase {
+  STARTUP_PHASE_UNSPECIFIED = 0;  // not reported (older agent)
+  STARTUP_NONE      = 1;  // start-up is over, or the pod is not starting
+  STARTUP_PREPARING = 2;  // no app container has started yet: image pull, init containers, volumes
+  STARTUP_STARTING  = 3;  // an app container's current run has not been Ready yet
 }
 
 // File-descriptor pressure for one pod — process-wide (sockets AND files),
@@ -1532,6 +1545,22 @@ message ContainerLifecycle {
   // bounded (the agent keeps the last 20). Sent in full on every report, so a
   // control plane that was unreachable still receives each restart's own reason.
   repeated RestartRecord restarts = 11;
+
+  // The current run (aegis-issues #28).
+  string image          = 12; // spec image
+  string state          = 13; // "waiting", "running", "terminated"; "" = no status yet
+  string waiting_reason = 14; // state.waiting.reason: ContainerCreating, CrashLoopBackOff, …
+  google.protobuf.Timestamp started_at = 15; // state.running.startedAt; unset unless running
+  bool   started        = 16; // containerStatuses[].started: its startup probe passed, or it has none
+  bool   ready          = 17; // containerStatuses[].ready
+  RunReadiness readiness = 18; // whether the current run has been Ready
+}
+
+// Whether one run of a container was ever Ready.
+enum RunReadiness {
+  RUN_READINESS_UNSPECIFIED = 0;  // not known: the agent was not watching for the whole run
+  RUN_NEVER_READY = 1;
+  RUN_WAS_READY   = 2;
 }
 
 // One container restart: how that run ended (lastState.terminated at the time
@@ -1551,6 +1580,8 @@ message RestartRecord {
   // Why log_tail is empty for a crashed run, e.g. "log rotated away",
   // "forbidden". "" when it was read or the run did not crash.
   string log_tail_unavailable = 7;
+  google.protobuf.Timestamp started_at = 8;  // lastState.terminated.startedAt
+  RunReadiness readiness = 9;  // whether the run was Ready before it ended
 }
 
 // A container probe as declared on the pod spec.
@@ -1561,6 +1592,7 @@ message Probe {
   uint32 timeout_secs      = 4;  // timeoutSeconds (Kubernetes default 1)
   uint32 period_secs       = 5;  // periodSeconds (default 10)
   uint32 failure_threshold = 6;  // failureThreshold (default 3)
+  uint32 initial_delay_secs = 7; // initialDelaySeconds (default 0)
 }
 
 // One container's CPU limit, as set on the pod spec (resources.limits.cpu).
@@ -1915,6 +1947,7 @@ message ControlUp {
     RemediationResult  remediation_result = 3;  // reply to a RemediationCommand
     ApplyResult        apply_result       = 4;  // reply to an ApplyCommand
     TracingResult      tracing_result     = 5;  // reply to a TracingCommand (#41)
+    ContainerLogResult container_log_result = 6;  // reply to a ContainerLogRequest (#28)
   }
 }
 
@@ -1927,7 +1960,25 @@ message ControlDown {
     ApplyCommand       apply_command       = 4;
     TracingCommand     tracing_command     = 5;  // #41
     TracesEndpoint     traces_endpoint     = 6;  // #41
+    ContainerLogRequest container_log_request = 7;  // #28
   }
+}
+
+// Asks for the last log lines of a container that is still running: one that
+// has not become Ready within its start-up limit, so no run has ended whose
+// log the agent would have read. The agent only reads (pods/log).
+message ContainerLogRequest {
+  string request_id = 1;  // correlates the ContainerLogResult
+  string namespace  = 2;
+  string pod_name   = 3;
+  string container  = 4;
+}
+
+message ContainerLogResult {
+  string request_id = 1;
+  repeated string lines = 2;  // the last lines, at most 100
+  string unavailable = 3;     // why lines is empty, as RestartRecord.log_tail_unavailable; "" when read
+  google.protobuf.Timestamp read_at = 4;
 }
 
 // The tenant's licensed machinery capabilities, pushed by the control plane
