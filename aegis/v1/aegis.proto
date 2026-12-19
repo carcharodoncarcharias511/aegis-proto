@@ -2161,6 +2161,7 @@ enum FeedEventKind {
   USER_REMOVED                = 13;
   BACKFILL_RECORD             = 14;  // a record's current state, sent in a backfill
   INCIDENT_UPDATED            = 15;  // the incident's severity changed
+  TRACE_PATHS                 = 16;  // a day's calls between services, from traces
 }
 
 message FeedEvent {
@@ -2181,6 +2182,7 @@ message FeedEvent {
     SessionCutoff      session_cutoff = 14;
     UserCutoff         user_cutoff = 15;
     UserRecord         user        = 16;
+    TracePathReport    trace_paths = 17;
   }
 }
 
@@ -2765,6 +2767,7 @@ message TraceUp {
     TraceDeletionResult   deletion = 3;
     TraceAuditEntry       audit    = 4;
     TraceWorkloadRequest  workload = 5;  // turn tracing on or off for a workload
+    TracePathReport       paths    = 6;  // a day's calls between services; sent again until stored
   }
 }
 
@@ -2776,6 +2779,7 @@ message TraceDown {
     TraceSummaryRequest   summary_request = 4;
     TraceDeletionRequest  deletion  = 5;
     EntitlementUpdate     entitlement = 6; // the tenant's licence features
+    TracePathReportStored paths_stored = 7;
   }
 }
 
@@ -2923,4 +2927,73 @@ message TraceAuditEntry {
   string action  = 2;  // trace_search, tracing_settings_changed, …
   string detail  = 3;
   google.protobuf.Timestamp at = 4;
+}
+
+// ── Late calls between services ───────────────────────────────────────────
+
+// One UTC day of calls between services, counted from the full traces kept by
+// the capture percentage (a trace kept only because it failed or was slow is
+// left out). Sent by the trace service after the day ends and again until the
+// CP answers with TracePathReportStored; the CP passes it to the analysis
+// engine (FeedEvent.trace_paths). It carries no user, session or device.
+message TracePathReport {
+  string report_id = 1;
+  string day       = 2;  // YYYY-MM-DD, UTC
+  google.protobuf.Timestamp generated_at = 3;
+  repeated TracePath paths = 4;
+  // The workloads with tracing on when the report was made.
+  repeated TracePathWorkload traced = 5;
+  // Set by the CP: who calls each called service with late calls, from the
+  // service map, so a caller the traces don't show can be named.
+  repeated TracePathCallers callers = 6;
+}
+
+message TracePathReportStored {
+  string report_id = 1;
+}
+
+message TracePathWorkload {
+  string cluster_id = 1;
+  string namespace  = 2;
+  string kind       = 3;
+  string name       = 4;
+}
+
+// The day's calls from one workload to another.
+message TracePath {
+  TracePathWorkload caller = 1;
+  TracePathWorkload callee = 2;
+  uint64 calls = 3;
+  // Calls received 100 ms or more after they were sent. A call whose callee
+  // also appears to finish after the caller had its answer is not counted:
+  // the two nodes' clocks differ.
+  uint64 late  = 4;
+  double shortest_late_ms = 5;
+  // 99% of the calls waited less than this.
+  double p99_ms     = 6;
+  double longest_ms = 7;
+  repeated TracePathCause   causes   = 8;  // of the late calls
+  repeated TracePathExample examples = 9;  // the longest waits
+  // Half of the calls waited less than this.
+  double typical_ms = 10;
+}
+
+message TracePathCause {
+  // new_connection, caller_cpu_throttled, callee_cpu_throttled,
+  // cpu_throttled (both), or "" when not determined.
+  string cause     = 1;
+  uint64 calls     = 2;
+  uint64 encrypted = 3;  // new_connection: of them, on an encrypted connection
+}
+
+message TracePathExample {
+  string trace_id = 1;
+  google.protobuf.Timestamp sent_at = 2;
+  double waited_ms = 3;
+  string cause     = 4;
+}
+
+message TracePathCallers {
+  TracePathWorkload callee = 1;
+  repeated TracePathWorkload callers = 2;
 }
