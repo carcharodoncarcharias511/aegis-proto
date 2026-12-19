@@ -1575,10 +1575,11 @@ message RestartRecord {
   // terminationMessagePolicy FallbackToLogsOnError). "" = none written.
   string termination_message = 5;
   // The last lines (at most 100) of the run that ended, read from the pod's log
-  // with previous=true. Read only for a run that crashed (exit code not 0).
+  // with previous=true. Read for a run that crashed (exit code not 0) and for
+  // one that ended, however it ended, without having been Ready.
   repeated string log_tail = 6;
-  // Why log_tail is empty for a crashed run, e.g. "log rotated away",
-  // "forbidden". "" when it was read or the run did not crash.
+  // Why log_tail is empty for such a run, e.g. "log rotated away",
+  // "forbidden". "" when it was read or was not to be read.
   string log_tail_unavailable = 7;
   google.protobuf.Timestamp started_at = 8;  // lastState.terminated.startedAt
   RunReadiness readiness = 9;  // whether the run was Ready before it ended
