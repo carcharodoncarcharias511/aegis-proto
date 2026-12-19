@@ -712,6 +712,21 @@ message AvailabilityStats {
   StartupPhase startup   = 5;
   // Since when the pod has been in that phase; unset when startup is NONE.
   google.protobuf.Timestamp startup_since = 6;
+  // What Kubernetes reports about a pod with a container that has never run: its
+  // recent Warning events (a volume that can't be mounted, a sandbox that can't
+  // be created), at most 3; with none, its latest event. Empty otherwise.
+  repeated PodEvent waiting_events = 7;
+  // Why waiting_events could not be read. "" when it was read or not needed.
+  string waiting_events_unavailable = 8;
+}
+
+// One Kubernetes event about a pod.
+message PodEvent {
+  string reason  = 1;  // FailedMount, FailedAttachVolume, Pulling, …
+  string message = 2;
+  bool   warning = 3;  // type Warning; false = Normal
+  uint32 count   = 4;  // how many times it was seen
+  google.protobuf.Timestamp last_seen = 5;
 }
 
 // A pod's start-up, from its containers' states (aegis-issues #28).
