@@ -2228,7 +2228,8 @@ enum FeedEventKind {
   USER_REMOVED                = 13;
   BACKFILL_RECORD             = 14;  // a record's current state, sent in a backfill
   INCIDENT_UPDATED            = 15;  // the incident's severity changed
-  TRACE_PATHS                 = 16;  // a day's calls between services, from traces
+  TRACE_PATHS                 = 16;  // not sent any more: the trace service sends the report to the engine itself (AnalysisIntake)
+  SERVICE_CALLERS             = 17;  // who calls each service, from the service map
 }
 
 message FeedEvent {
@@ -2249,8 +2250,17 @@ message FeedEvent {
     SessionCutoff      session_cutoff = 14;
     UserCutoff         user_cutoff = 15;
     UserRecord         user        = 16;
-    TracePathReport    trace_paths = 17;
+    TracePathReport    trace_paths = 17;  // not sent any more (see TRACE_PATHS)
+    ServiceCallers     callers     = 18;
   }
+}
+
+// Who calls each service, from the service map, whole each time. Sent in a
+// backfill and when it changes. The engine keeps the last one, so a late-call
+// finding can name the callers the traces don't show while the CP is down.
+message ServiceCallers {
+  google.protobuf.Timestamp generated_at = 1;
+  repeated TracePathCallers callers = 2;
 }
 
 // An incident as the CP holds it.
@@ -2371,7 +2381,8 @@ message UserRecord {
 //      (one per tenant): TraceLink. Results of turning tracing on or off,
 //      incident windows, summary questions and deletions come down; summaries,
 //      deletion results and audit entries go up.
-// Spans never pass through the CP.
+// Spans never pass through the CP, nor do the anomalies and the late-call
+// report (AnalysisIntake, below).
 // ═══════════════════════════════════════════════════════════════════════════
 
 // ── CP -> agent: turning tracing on or off for a workload ─────────────────
@@ -2425,7 +2436,10 @@ message TracingResult {
 // control stream registers and again when it changes. An empty address means
 // tracing is not set up for the tenant.
 message TracesEndpoint {
-  string address     = 1;  // host:port
+  // host:port. With several copies of the trace service, one for each,
+  // comma-separated: an agent uses the one its node's name picks, and the next
+  // while that one can't be reached.
+  string address     = 1;
   string server_name = 2;  // the name on the trace service's certificate
 }
 
@@ -2834,7 +2848,7 @@ message TraceUp {
     TraceDeletionResult   deletion = 3;
     TraceAuditEntry       audit    = 4;
     TraceWorkloadRequest  workload = 5;  // turn tracing on or off for a workload
-    TracePathReport       paths    = 6;  // a day's calls between services; sent again until stored
+    TracePathReport       paths    = 6;  // not sent any more: it goes to the analysis engine (AnalysisIntake)
   }
 }
 
@@ -2846,14 +2860,15 @@ message TraceDown {
     TraceSummaryRequest   summary_request = 4;
     TraceDeletionRequest  deletion  = 5;
     EntitlementUpdate     entitlement = 6; // the tenant's licence features
-    TracePathReportStored paths_stored = 7;
+    TracePathReportStored paths_stored = 7;  // not sent any more
   }
 }
 
 message TraceLinkHello {
   string version = 1;
-  // Where agents reach the trace service (host:port), and the name on its
-  // certificate. The CP passes them to the agents as TracesEndpoint.
+  // Where agents reach the trace service (host:port; with several copies, one
+  // for each, comma-separated), and the name on its certificate. The CP passes
+  // them to the agents as TracesEndpoint.
   string address     = 2;
   string server_name = 3;
 }
@@ -3000,9 +3015,9 @@ message TraceAuditEntry {
 
 // One UTC day of calls between services, counted from the full traces kept by
 // the capture percentage (a trace kept only because it failed or was slow is
-// left out). Sent by the trace service after the day ends and again until the
-// CP answers with TracePathReportStored; the CP passes it to the analysis
-// engine (FeedEvent.trace_paths). It carries no user, session or device.
+// left out). Sent by the trace service to the analysis engine (AnalysisIntake)
+// after the day ends, and again until the engine has stored it. It carries no
+// user, session or device.
 message TracePathReport {
   string report_id = 1;
   string day       = 2;  // YYYY-MM-DD, UTC
@@ -3010,8 +3025,7 @@ message TracePathReport {
   repeated TracePath paths = 4;
   // The workloads with tracing on when the report was made.
   repeated TracePathWorkload traced = 5;
-  // Set by the CP: who calls each called service with late calls, from the
-  // service map, so a caller the traces don't show can be named.
+  // Not set any more: the engine has them from ServiceCallers.
   repeated TracePathCallers callers = 6;
 }
 
@@ -3063,4 +3077,283 @@ message TracePathExample {
 message TracePathCallers {
   TracePathWorkload callee = 1;
   repeated TracePathWorkload callers = 2;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Straight to the analysis engine (aegis-issues #50)
+//
+// The tenant's anomaly detector and trace service each open a stream to the
+// tenant's analysis engine over mTLS. The engine serves only certificates of
+// its own tenant (OU) with CN "aegis-detector" or "aegis-traces". Nothing here
+// passes through the CP.
+//
+// Every message carries an ID and a revision. The engine answers with
+// IntakeStored once it is committed; the sender keeps a message and sends it
+// again until then, over restarts of either side. A revision at or below the
+// one stored changes nothing and is answered again.
+// ═══════════════════════════════════════════════════════════════════════════
+
+service AnalysisIntake {
+  rpc OpenIntake(stream IntakeUp) returns (stream IntakeDown);
+}
+
+message IntakeUp {
+  oneof payload {
+    IntakeHello     hello   = 1;  // the first message
+    TraceAnomaly    anomaly = 2;  // from the detector: started, changed or ended
+    TracePathReport paths   = 3;  // from the trace service: a day's late calls
+    IntakeWaiting   waiting = 4;  // every 30 s
+  }
+}
+
+message IntakeHello {
+  string version = 1;
+}
+
+// Messages the sender keeps that the engine has not stored yet.
+message IntakeWaiting {
+  uint32 messages = 1;
+}
+
+message IntakeDown {
+  oneof payload {
+    IntakeReady  ready  = 1;  // the answer to IntakeHello
+    IntakeStored stored = 2;
+  }
+}
+
+message IntakeReady {
+  string engine_version = 1;
+}
+
+message IntakeStored {
+  string id       = 1;  // TraceAnomaly.anomaly_id or TracePathReport.report_id
+  uint64 revision = 2;  // 0 for a report
+}
+
+enum AnomalyType {
+  ANOMALY_TYPE_UNSPECIFIED = 0;
+  ANOMALY_SLOWER           = 1;
+  ANOMALY_FASTER           = 2;  // much faster than usual, such as requests ending early
+  ANOMALY_MORE_ERRORS      = 3;
+  ANOMALY_MORE_REQUESTS    = 4;
+  ANOMALY_FEWER_REQUESTS   = 5;  // down to none
+  ANOMALY_SLOWLY_RISING    = 6;  // the normal itself has risen since 4 weeks before
+}
+
+enum AnomalyEnd {
+  ANOMALY_END_UNSPECIFIED = 0;
+  ANOMALY_BACK_TO_NORMAL  = 1;  // the finding resolves 24 hours later, unless it comes back
+  ANOMALY_LEFT_OUT        = 2;  // an admin left the endpoint out: it resolves at once
+  ANOMALY_TURNED_OFF      = 3;  // an admin turned this cohort or type off: it resolves at once
+}
+
+// One anomaly: cohorts abnormal at the same time in the same slow part (or the
+// same request, for requests and errors), whole each time it is sent. The same
+// anomaly again, within 24 hours of its end, keeps its ID and adds an episode.
+//
+// Values are ms for SLOWER, FASTER and SLOWLY_RISING, requests a minute for
+// MORE_REQUESTS and FEWER_REQUESTS, and a share (0-1) of requests for
+// MORE_ERRORS.
+//
+// It carries no user, session or device ID: counts and trace IDs only.
+message TraceAnomaly {
+  string      anomaly_id = 1;
+  uint64      revision   = 2;  // rises with every change
+  AnomalyType type       = 3;
+
+  // The request: the service that serves it and its endpoint. endpoint "" is
+  // every endpoint of the cohort (endpoints says how many); service is then
+  // the one that takes most of them in.
+  TracePathWorkload service   = 4;
+  string            endpoint  = 5;
+  uint32            endpoints = 6;
+  // The service takes the request from outside, so the records of the Traces
+  // tab have it as their endpoint.
+  bool              entry     = 7;
+
+  // The cohorts affected, the worst first. everyone: every cohort of every
+  // field with enough requests to judge is affected, and none is named.
+  repeated AnomalyCohort cohorts = 8;
+  bool   everyone      = 9;
+  // Every other cohort of the first one's field is in its usual range.
+  bool   others_normal = 10;
+
+  // Where the extra time is, or where the errors start. part_kind: self,
+  // service, database, queue or outside.
+  string part      = 11;
+  string part_kind = 12;
+
+  google.protobuf.Timestamp started_at = 13;  // of the last episode
+  google.protobuf.Timestamp ended_at   = 14;  // unset while it goes on
+  google.protobuf.Timestamp updated_at = 15;
+  AnomalyEnd end = 16;
+
+  // The value of the first cohort (everyone: of all requests) and its usual
+  // range. After the end, the worst value of the last episode.
+  double now    = 17;
+  double normal = 18;
+  double low    = 19;
+  double high   = 20;
+  // The normal is for the hour of the day on this weekday; false: for the hour
+  // on any day, or for every hour seen, as little has been seen yet.
+  bool   weekday_normal = 21;
+  // A new app version without a normal of its own: the version before it,
+  // whose normal it is compared with.
+  string compared_with = 22;
+
+  repeated AnomalyPoint     points   = 23;  // oldest first
+  repeated AnomalyPart      parts    = 24;  // SLOWER, FASTER, SLOWLY_RISING
+  repeated AnomalyError     errors   = 25;  // MORE_ERRORS
+  repeated AnomalyOther     others   = 26;  // the cohorts of the first one's field
+  repeated AnomalyAlso      also     = 27;  // cohorts of other fields affected
+  repeated AnomalyFieldSpan fields   = 28;  // each field's cohorts, when everyone is affected
+  repeated AnomalyWeek      weeks    = 29;  // SLOWLY_RISING
+
+  // Since started_at. FEWER_REQUESTS: those usually seen at this hour and not
+  // seen since.
+  uint64 users    = 30;
+  uint64 devices  = 31;
+  uint64 sessions = 32;
+  uint64 requests = 33;
+  uint64 failed   = 34;
+
+  repeated AnomalyTrace   examples = 35;
+  repeated AnomalyEpisode episodes = 36;  // newest first
+
+  // FEWER_REQUESTS: when the last request came, and what Aegis checked of its
+  // own work in that time.
+  google.protobuf.Timestamp last_request_at = 37;
+  bool   capture_on      = 38;  // for every endpoint of it
+  bool   trace_service_up = 39;  // the whole time
+  uint64 spans_lost      = 40;
+}
+
+// field: app, os, browser, country, region or network.
+message AnomalyCohort {
+  string field = 1;
+  string value = 2;
+}
+
+message AnomalyPoint {
+  google.protobuf.Timestamp at = 1;
+  double value    = 2;
+  double low      = 3;
+  double high     = 4;
+  bool   measured = 5;  // false: not judged, or too few requests for a value
+  bool   outside  = 6;
+}
+
+message AnomalyPart {
+  string part = 1;  // "itself", or the service, database, queue or outside address
+  string kind = 2;
+  double now  = 3;
+  double low  = 4;
+  double high = 5;
+  bool   has_normal = 6;
+  bool   slow = 7;  // the extra time is here
+}
+
+message AnomalyError {
+  string part   = 1;  // where the error started
+  string error  = 2;  // a status, such as "503" or "UNAVAILABLE"
+  uint64 failed = 3;
+}
+
+message AnomalyOther {
+  AnomalyCohort cohort = 1;
+  uint64 requests = 2;
+  double now      = 3;
+  double low      = 4;
+  double high     = 5;
+  bool   has_normal = 6;
+  bool   affected = 7;
+}
+
+// A cohort of another field also outside its range: share is the part of its
+// requests that are also of the first cohort, which explains it.
+message AnomalyAlso {
+  AnomalyCohort cohort = 1;
+  double now   = 2;
+  double low   = 3;
+  double high  = 4;
+  double share = 5;  // 0-1
+}
+
+message AnomalyFieldSpan {
+  string field    = 1;
+  uint32 cohorts  = 2;  // with enough requests to judge
+  uint32 affected = 3;
+}
+
+message AnomalyWeek {
+  google.protobuf.Timestamp week = 1;
+  double value = 2;
+}
+
+message AnomalyTrace {
+  string trace_id = 1;
+  google.protobuf.Timestamp at = 2;
+  string endpoint = 3;
+  double took_ms  = 4;
+  bool   failed   = 5;
+}
+
+message AnomalyEpisode {
+  google.protobuf.Timestamp from = 1;
+  google.protobuf.Timestamp to   = 2;  // unset while it goes on
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Between copies of one trace service (aegis-issues #50)
+//
+// Each agent sends to one copy. Every trace has one copy that groups it, picked
+// by its trace ID; the copy that gets a span of another's trace passes it on.
+// What links traces (a message, an order, a payment) is matched by one copy for
+// each key, which tells the others. mTLS with the tenant's "aegis-traces"
+// certificate on both ends.
+// ═══════════════════════════════════════════════════════════════════════════
+
+service TraceCopies {
+  rpc OpenCopy(stream CopyUp) returns (stream CopyDown);
+}
+
+message CopyUp {
+  oneof payload {
+    CopyHello hello = 1;
+    // Spans of the other copy's traces. Answered by CopyWritten once they are
+    // on its disk; kept and sent again until then.
+    CopySpans spans = 2;
+    CopyNote  note  = 3;
+  }
+}
+
+message CopyDown {
+  oneof payload {
+    CopyWritten written = 1;
+  }
+}
+
+message CopyHello {
+  uint32 copy    = 1;
+  uint32 copies  = 2;
+  string version = 3;
+}
+
+message CopySpans {
+  uint64 seq  = 1;
+  bytes  spans = 2;  // the service's own form; both ends run one version
+}
+
+// Every batch up to seq is on the other copy's disk.
+message CopyWritten {
+  uint64 seq = 1;
+}
+
+// What one copy tells another, in the service's own form: a key to match, a
+// match, a copy's state, pod readings, and the settings, licence and open
+// incidents from the copy that holds the link to the CP.
+message CopyNote {
+  string kind = 1;
+  bytes  body = 2;
 }
