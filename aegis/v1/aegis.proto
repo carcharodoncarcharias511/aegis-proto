@@ -3146,6 +3146,9 @@ enum AnomalyEnd {
   ANOMALY_BACK_TO_NORMAL  = 1;  // the finding resolves 24 hours later, unless it comes back
   ANOMALY_LEFT_OUT        = 2;  // an admin left the endpoint out: it resolves at once
   ANOMALY_TURNED_OFF      = 3;  // an admin turned this cohort or type off: it resolves at once
+  // Raised before the evidence bar (aegis-issues #50) and did not meet it when
+  // judged again: it resolves at once.
+  ANOMALY_EVIDENCE_BAR    = 4;
 }
 
 // One anomaly: cohorts abnormal at the same time in the same slow part (or the
@@ -3227,6 +3230,61 @@ message TraceAnomaly {
   bool   capture_on      = 38;  // for every endpoint of it
   bool   trace_service_up = 39;  // the whole time
   uint64 spans_lost      = 40;
+
+  // The readings that raised it, kept as they were then (aegis-issues #50).
+  // Unset on anomalies raised before the evidence bar.
+  AnomalyProof proof = 41;
+}
+
+// The 15 minutes that raised an anomaly: three 5-minute points, each outside
+// the normal by enough, with enough requests and people, against a normal of
+// at least 7 days of that hour. Values as in TraceAnomaly; times are exact
+// medians of the requests themselves.
+message AnomalyProof {
+  google.protobuf.Timestamp from = 1;
+  google.protobuf.Timestamp to   = 2;
+  // Every cohort of its field moved together: raised for everyone. Else the
+  // cohort, worse than the rest of its field by at least 25% on every point.
+  bool          everyone = 3;
+  AnomalyCohort cohort   = 4;
+  uint64 requests = 5;  // in the 15 minutes; FEWER_REQUESTS: those expected
+  uint64 users    = 6;  // FEWER_REQUESTS: in the same 15 minutes a week before
+  // The 15 minutes as a whole, against the normal then.
+  double value  = 7;
+  double normal = 8;
+  double low    = 9;
+  double high   = 10;
+  // Where it is raised: 25% (and 10 ms for a time) beyond the normal; it ends
+  // after 15 minutes back on the normal side of it.
+  double line   = 11;
+  repeated AnomalyProofPoint points = 12;
+  // Days of that hour the normal was learned from, and whether only the same
+  // weekday's were.
+  uint32 normal_days    = 13;
+  bool   weekday_normal = 14;
+  // The rest of the field, then its other cohorts, at the same points.
+  repeated AnomalyProofPeer peers = 15;
+  // Raised before the evidence bar; these are the readings it met it on when
+  // judged again.
+  bool rejudged = 16;
+}
+
+message AnomalyProofPoint {
+  google.protobuf.Timestamp from = 1;  // 5 minutes from here
+  uint64 requests = 2;
+  uint64 failed   = 3;
+  uint64 users    = 4;
+  double value    = 5;
+  double normal   = 6;
+  double low      = 7;
+  double high     = 8;
+}
+
+message AnomalyProofPeer {
+  AnomalyCohort cohort   = 1;  // unset for the rest of the field together
+  uint64        requests = 2;
+  repeated double values = 3;  // one for each point; -1: too few requests
+  double        normal   = 4;
 }
 
 // field: app, os, browser, country, region or network.
