@@ -3247,15 +3247,15 @@ message AnomalyProof {
   // cohort, worse than the rest of its field by at least 25% on every point.
   bool          everyone = 3;
   AnomalyCohort cohort   = 4;
-  uint64 requests = 5;  // in the 15 minutes; FEWER_REQUESTS: those expected
-  uint64 users    = 6;  // FEWER_REQUESTS: in the same 15 minutes a week before
-  // The 15 minutes as a whole, against the normal then.
+  uint64 requests = 5;  // from `from` to `to`; FEWER_REQUESTS: those expected
+  uint64 users    = 6;  // FEWER_REQUESTS: in the same minutes a week before
+  // Those minutes as a whole, against the normal then.
   double value  = 7;
   double normal = 8;
   double low    = 9;
   double high   = 10;
-  // Where it is raised: 25% (and 10 ms for a time) beyond the normal; it ends
-  // after 15 minutes back on the normal side of it.
+  // The time a request is slow or fast beyond (SLOWER, FASTER), the share that
+  // usually fails, or the requests a minute usually reached.
   double line   = 11;
   repeated AnomalyProofPoint points = 12;
   // Days of that hour the normal was learned from, and whether only the same
@@ -3267,10 +3267,14 @@ message AnomalyProof {
   // Raised before the evidence bar; these are the readings it met it on when
   // judged again.
   bool rejudged = 16;
+  // Requests that were slow, fast or failed (all of them for a number of
+  // requests), and how many usually are.
+  uint64 over     = 17;
+  double expected = 18;
 }
 
 message AnomalyProofPoint {
-  google.protobuf.Timestamp from = 1;  // 5 minutes from here
+  google.protobuf.Timestamp from = 1;  // the minute from here
   uint64 requests = 2;
   uint64 failed   = 3;
   uint64 users    = 4;
@@ -3278,6 +3282,9 @@ message AnomalyProofPoint {
   double normal   = 6;
   double low      = 7;
   double high     = 8;
+  uint64 over     = 9;   // as AnomalyProof.over, in this minute
+  double expected = 10;
+  double past_ms  = 11;  // SLOWER, FASTER: median of the requests past the line
 }
 
 message AnomalyProofPeer {
@@ -3285,6 +3292,8 @@ message AnomalyProofPeer {
   uint64        requests = 2;
   repeated double values = 3;  // one for each point; -1: too few requests
   double        normal   = 4;
+  repeated uint64 overs  = 5;  // past the line at each point
+  repeated uint64 counts = 6;  // requests at each point
 }
 
 // field: app, os, browser, country, region or network.
@@ -3300,6 +3309,11 @@ message AnomalyPoint {
   double high     = 4;
   bool   measured = 5;  // false: not judged, or too few requests for a value
   bool   outside  = 6;
+  // Of an anomaly with a proof, a point is a minute: its requests, those past
+  // the line and how many usually are.
+  uint64 requests = 7;
+  uint64 over     = 8;
+  double expected = 9;
 }
 
 message AnomalyPart {
@@ -3326,6 +3340,8 @@ message AnomalyOther {
   double high     = 5;
   bool   has_normal = 6;
   bool   affected = 7;
+  uint64 over     = 8;  // past the line in the minutes of the proof
+  double expected = 9;
 }
 
 // A cohort of another field also outside its range: share is the part of its
@@ -3360,6 +3376,7 @@ message AnomalyTrace {
 message AnomalyEpisode {
   google.protobuf.Timestamp from = 1;
   google.protobuf.Timestamp to   = 2;  // unset while it goes on
+  uint64 over = 3;  // past the line in what raised it
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
