@@ -2177,6 +2177,50 @@ message DemoCommandResult {
 
 service AnalysisFeed {
   rpc SubscribeEvents(SubscribeRequest) returns (stream FeedMessage);
+  // What the engine knows that the CP alerts people about (aegis-issues #51).
+  // Sent whole every 30 s and when it changes.
+  rpc ReportAlertState(AlertState) returns (AlertStateAck);
+}
+
+// The engine's side of alerting: its active findings, and an outage of the CP
+// it saw and alerted itself.
+message AlertState {
+  repeated AlertFinding findings = 1;  // every active finding
+  // The last time the engine could not reach this CP for 5 minutes or more;
+  // unset if none. Repeated until the engine restarts.
+  CpOutage cp_outage = 2;
+}
+
+message AlertFinding {
+  string id = 1;
+  int64 number = 2;       // F-<number>
+  string summary = 3;
+  string severity = 4;    // now, soon, worth
+  string cluster_id = 5;
+  string namespace = 6;
+  string workload = 7;
+  google.protobuf.Timestamp activated_at = 8;
+}
+
+message CpOutage {
+  google.protobuf.Timestamp lost_at = 1;
+  google.protobuf.Timestamp alerted_at = 2;
+  google.protobuf.Timestamp back_at = 3;
+}
+
+message AlertStateAck {}
+
+// Who the engine tells if this CP stops answering, and how: the CP cannot
+// report itself down. Sent at subscribe and when it changes; the engine keeps
+// the last one.
+message AlertFallback {
+  repeated string emails = 1;          // admins with email on for lost connection
+  string slack_token = 2;              // "" = Slack not connected
+  repeated string slack_channels = 3;  // the channel and the admins' direct messages
+  string push_relay_url = 4;           // "" = push not set up
+  string push_relay_token = 5;
+  repeated string push_tokens = 6;     // admins' phones with push on
+  string web_url = 7;
 }
 
 message SubscribeRequest {
@@ -2191,6 +2235,7 @@ message FeedMessage {
     FeedHeartbeat  heartbeat      = 2;
     BackfillStart  backfill_start = 3;
     BackfillEnd    backfill_end   = 4;
+    AlertFallback  alert_fallback = 5;
   }
 }
 
